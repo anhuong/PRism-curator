@@ -40,6 +40,13 @@ import threading
 from typing import Callable, Any, Optional, Iterable, List, Dict, Tuple
 
 
+# Per-process unique run id, embedded in every output filename so concurrent/sequential invocations
+# writing into a SHARED out-root never collide (see BucketBuffers._path_for). Prefer a caller-supplied
+# tag (STAGE1_RUN_TAG, e.g. the week name) for readable filenames; else fall back to pid+time.
+_STAGE1_RUN_ID = os.environ.get("STAGE1_RUN_TAG", "").strip().replace("/", "_") \
+    or f"r{os.getpid()}_{int(time.time())}"
+
+
 # ----------------------------
 # Event type sets
 # ----------------------------
@@ -1416,18 +1423,26 @@ class BucketBuffers:
 
     # bucket -> list[dict]
     bufs: Dict[int, List[dict]] = field(default_factory=lambda: defaultdict(list))
-    # bucket -> next seq
+    # bucket -> next seq  (kept for compatibility; no longer used for filenames after small-file fix)
     seq: Dict[int, int] = field(default_factory=lambda: defaultdict(int))
+    # bucket -> open ParquetWriter (one file per bucket per worker; small-file fix)
+    writers: Dict[int, Any] = field(default_factory=dict)
 
     def _dir_for_bucket(self, b: int) -> str:
         # Hive partition directory
         return os.path.join(self.dataset_root, f"repo_bucket={b:04d}")
 
     def _path_for(self, b: int) -> str:
-        s = self.seq[b]
-        self.seq[b] = s + 1
-        # worker id embedded; unique even with concurrent writers
-        fname = f"{Path(self.dataset_root).name}_w{self.worker_id:03d}_{s:010d}.parquet"
+        # SMALL-FILE FIX: ONE output file per (bucket, worker, invocation) — not one per flush. The old
+        # code incremented seq[b] on every flush, so a worker that flushed a bucket N times wrote N files;
+        # over 513 weeks x ~20 workers this exploded to ~10,674 tiny files per bucket and made Stage2's
+        # read phase pathologically slow. Now each bucket opens ONE ParquetWriter (see flush_bucket) and
+        # all its flushes become row-groups in that single file. RUN_ID keeps it globally unique (no
+        # clobber across invocations). No seq -> exactly one file per (bucket, worker, run).
+        fname = (
+            f"{Path(self.dataset_root).name}_{_STAGE1_RUN_ID}"
+            f"_w{self.worker_id:03d}.parquet"
+        )
         return os.path.join(self._dir_for_bucket(b), fname)
 
     def add(self, b: int, row: dict):
@@ -1451,22 +1466,33 @@ class BucketBuffers:
 
         out_dir = self._dir_for_bucket(b)
         os.makedirs(out_dir, exist_ok=True)
-        out_path = self._path_for(b)
 
         table = pa.Table.from_pylist(buf, schema=SCHEMA)
-        pq.write_table(
-            table,
-            out_path,
-            compression=self.compression,
-            use_dictionary=True,
-            write_statistics=True,
-            row_group_size=self.row_group_size,
-        )
+        # Append this flush as row-group(s) to the bucket's SINGLE open writer (created on first flush),
+        # so periodic flushing still bounds memory but produces one file, not one-per-flush.
+        w = self.writers.get(b)
+        if w is None:
+            w = pq.ParquetWriter(
+                self._path_for(b),
+                SCHEMA,
+                compression=self.compression,
+                use_dictionary=True,
+                write_statistics=True,
+            )
+            self.writers[b] = w
+        w.write_table(table, row_group_size=self.row_group_size)
         buf.clear()
 
     def flush_all(self):
         for b in list(self.bufs.keys()):
             self.flush_bucket(b)
+        # close all open per-bucket writers so the single files are finalized
+        for b, w in list(self.writers.items()):
+            try:
+                w.close()
+            except Exception:
+                pass
+        self.writers.clear()
 
 
 # ----------------------------
